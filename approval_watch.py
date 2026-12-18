@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import os
 import re
 import sys
 import time
@@ -23,7 +24,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.5.0"
+VERSION = "0.6.0"
 
 # ---------------------------------------------------------------- keccak-256
 # Pure-Python Keccak-256 (Ethereum flavour, 0x01 padding -- not NIST SHA3).
@@ -511,6 +512,64 @@ def _fmt(a: dict) -> str:
             f"         " + "; ".join(a["reasons"]))
 
 
+def alert_text(alerts: list[dict]) -> str:
+    """Human alert body for webhook/Telegram. Public chain data only:
+    wallet, token, spender, amount -- never keys (this tool has none)."""
+    lines = [f"approval-watch: {len(alerts)} NEW approval(s) need a look"]
+    for a in alerts:
+        lines.append("NEW " + _fmt(a))
+        lines.append(f"         wallet={a['owner']} "
+                     f"check spender: {EXPLORERS[a['chain']]}/address/"
+                     f"{a['spender']}")
+        if a.get("tx"):
+            lines.append(f"         tx: {EXPLORERS[a['chain']]}/tx/{a['tx']}")
+    lines.append("To revoke, use your own wallet at https://revoke.cash "
+                 "(pick the chain above). approval-watch never signs.")
+    return "\n".join(lines)
+
+
+def _cap(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    note = "\n... truncated; run approval-watch locally for the full list"
+    return text[:limit - len(note)] + note
+
+
+def send_webhook(url: str, alerts: list[dict], fmt: str = "generic",
+                 telegram_chat_id=None, timeout: float = 10.0,
+                 _open=None) -> int:
+    """POST new-approval alerts to the user's OWN endpoint.
+
+    For Telegram the URL is the user's own bot endpoint
+    (https://api.telegram.org/bot<TOKEN>/sendMessage); the token stays
+    in their command line / environment and is never logged here.
+    No default destination exists: nothing is sent unless --webhook-url
+    (or APPROVAL_WATCH_WEBHOOK) is set and an alert actually fires.
+    """
+    text = alert_text(alerts)
+    if fmt == "telegram":
+        if telegram_chat_id in (None, ""):
+            raise ValueError("telegram format needs a chat id "
+                             "(--telegram-chat-id)")
+        payload = {"chat_id": telegram_chat_id, "text": _cap(text, 4096),
+                   "disable_web_page_preview": True}
+    elif fmt == "discord":
+        payload = {"content": _cap(text, 1900)}
+    elif fmt == "slack":
+        payload = {"text": _cap(text, 4000)}
+    else:
+        payload = {"text": text, "tool": "approval-watch",
+                   "version": VERSION, "alerts": alerts}
+    req = urllib.request.Request(
+        url, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json",
+                 "User-Agent": f"approval-watch/{VERSION}"})
+    opener = _open or urllib.request.urlopen
+    with opener(req, timeout=timeout) as resp:
+        resp.read()
+        return resp.status
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description="Watch-only EVM approval monitor. No keys, no signing. "
@@ -537,6 +596,22 @@ def main(argv: list[str] | None = None) -> int:
                    help="cron mode: print only NEW approvals (nothing if none)")
     p.add_argument("--fail-on-high", action="store_true",
                    help="exit 2 if a NEW high-risk approval is found (for cron)")
+    p.add_argument("--webhook-url",
+                   default=os.environ.get("APPROVAL_WATCH_WEBHOOK"),
+                   help="POST new-approval alerts to your own webhook "
+                        "(Discord/Slack/your Telegram bot); or set "
+                        "APPROVAL_WATCH_WEBHOOK. Nothing is sent when "
+                        "there is no new alert.")
+    p.add_argument("--webhook-format",
+                   choices=("generic", "discord", "slack", "telegram"),
+                   default="generic")
+    p.add_argument("--telegram-chat-id",
+                   default=os.environ.get("APPROVAL_WATCH_TELEGRAM_CHAT_ID"),
+                   help="chat id for --webhook-format telegram (your own "
+                        "bot); or set APPROVAL_WATCH_TELEGRAM_CHAT_ID")
+    p.add_argument("--alert-on", choices=("high", "new"), default="high",
+                   help="webhook fires on NEW high-risk approvals "
+                        "(default) or on every NEW approval")
     p.add_argument("--version", action="version",
                    version=f"approval-watch {VERSION}")
     args = p.parse_args(argv)
@@ -557,6 +632,19 @@ def main(argv: list[str] | None = None) -> int:
                 f"(choose from {', '.join(sorted(CHAINS))}, or all)")
     if args.rpc and len(chain_names) > 1:
         p.error("--rpc only makes sense with a single --chain")
+    # Webhook misconfiguration must fail before scanning, not after a
+    # high-risk approval was found and the state cursor moved past it.
+    if args.webhook_url and not args.webhook_url.startswith(
+            ("https://", "http://")):
+        p.error("--webhook-url must start with https:// (or http:// "
+                "for a local receiver)")
+    if args.webhook_format == "telegram" and not args.telegram_chat_id:
+        p.error("--webhook-format telegram needs --telegram-chat-id "
+                "(or APPROVAL_WATCH_TELEGRAM_CHAT_ID)")
+    if (args.webhook_format != "generic" or args.telegram_chat_id) \
+            and not args.webhook_url:
+        p.error("--webhook-format/--telegram-chat-id need --webhook-url "
+                "(or APPROVAL_WATCH_WEBHOOK)")
 
     if args.demo and len(chain_names) > 1:
         print("note: --demo sample logs are single-chain; "
@@ -606,6 +694,25 @@ def main(argv: list[str] | None = None) -> int:
             results.append({"address": owner, "chain": chain,
                             "from_block": from_block, "to_block": to_block,
                             "new": new, "active": active})
+    alerts = [a for r in results for a in r["new"]
+              if args.alert_on == "new" or a["risk"] == "high"]
+    if args.webhook_url and alerts:
+        try:
+            send_webhook(args.webhook_url, alerts, args.webhook_format,
+                         args.telegram_chat_id)
+        except Exception as e:  # noqa: BLE001 -- sanitized below
+            # Never echo the URL: a Telegram/Discord webhook URL embeds
+            # a secret token. And do NOT save state: the cursor must not
+            # move past an alert nobody received, so the next cron run
+            # retries delivery instead of silently swallowing it.
+            detail = (f"HTTP {e.code}" if isinstance(
+                e, urllib.error.HTTPError) else type(e).__name__)
+            print(f"error: webhook delivery failed ({detail}); state "
+                  "not saved, next run will retry the alert",
+                  file=sys.stderr)
+            return 1
+        print(f"approval-watch: sent {len(alerts)} alert(s) to webhook",
+              file=sys.stderr)
     if args.state:
         save_state(args.state, state)
 

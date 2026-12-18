@@ -5,7 +5,7 @@
 collection-wide) plus Permit2 `Approval` / `Permit` / `Lockdown`
 events, flags unlimited and NFT-wide approvals, and — with a local
 state file — only alerts when a **new** risky approval appears. Built
-to run unattended on cron. (v0.5.0)
+to run unattended on cron. (v0.6.0)
 
 No private keys. No signing. No account. No dependencies (Python 3.10+
 standard library only). It never revokes anything: revoking is a
@@ -86,6 +86,23 @@ same code path but were not individually live-verified that day. `--allowlist fi
 spender addresses you trust (downgraded, never hidden). `--json` for
 machine-readable output.
 
+Push alerts to your own Telegram bot / Discord / Slack (v0.6): the
+alert fires only on **new** approvals (high-risk by default,
+`--alert-on new` for all), carries spender + explorer + revoke links,
+and nothing is sent on a quiet run. Your bot token stays in your own
+URL/environment and is never logged; if delivery fails the state file
+is **not** saved, so the next cron run retries instead of swallowing
+the alert.
+
+```bash
+export APPROVAL_WATCH_WEBHOOK="https://api.telegram.org/bot<TOKEN>/sendMessage"
+export APPROVAL_WATCH_TELEGRAM_CHAT_ID=<CHAT_ID>
+python3 approval_watch.py --address 0xYourWallet --chain all \
+  --state ~/.approval-watch/state.json --quiet --fail-on-high \
+  --webhook-format telegram
+# Discord/Slack: --webhook-url <their webhook> --webhook-format discord|slack
+```
+
 Cron example (hourly, alert only on new high-risk):
 
 ```cron
@@ -160,7 +177,9 @@ python3 -m unittest discover -s tests -v
    README donate links settling straight to the maintainer's wallet).
    Expected value is small and uncertain — treat as bonus, not salary.
 3. **Paid hosted alerts** (the real product if traction appears):
-   multi-wallet/multi-chain monitoring with Telegram/email alerts,
+   multi-wallet/multi-chain monitoring with Telegram/email alerts
+   (self-hosted Telegram/Discord/Slack push shipped in v0.6; hosted =
+   no cron/RPC babysitting),
    billed in USDC (crypto-only, no card/KYC payout rail needed on our
    side). The self-hosted CLI stays free; hosting + alerting is the
    convenience people pay for.

@@ -419,3 +419,130 @@ class TestV050UserFacing(unittest.TestCase):
                      "0x1111111111111111111111111111111111111111",
                      "--chain", "solana", "--demo",
                      "examples/sample-logs.json"])
+
+
+class TestV060Webhook(unittest.TestCase):
+    OWNER = "0x1111111111111111111111111111111111111111"
+
+    def _alerts(self):
+        import contextlib, io, json as _json
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            aw.main(["--address", self.OWNER, "--demo",
+                     "examples/sample-logs.json", "--json"])
+        return _json.loads(buf.getvalue())["new"]
+
+    def _fake_open(self, captured):
+        class Resp:
+            status = 200
+            def read(self): return b"{}"
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        def _open(req, timeout=None):
+            import json as _json
+            captured["url"] = req.full_url
+            captured["payload"] = _json.loads(req.data.decode())
+            return Resp()
+        return _open
+
+    def test_alert_text_has_spender_explorer_and_revoke(self):
+        text = aw.alert_text(self._alerts())
+        self.assertIn("NEW approval", text)
+        self.assertIn("https://etherscan.io/address/0x", text)
+        self.assertIn("https://revoke.cash", text)
+        self.assertIn("never signs", text)
+
+    def test_payload_formats(self):
+        alerts = self._alerts()
+        for fmt, key in [("generic", "alerts"), ("discord", "content"),
+                         ("slack", "text")]:
+            cap = {}
+            self.assertEqual(aw.send_webhook(
+                "https://example.invalid/hook", alerts, fmt,
+                _open=self._fake_open(cap)), 200)
+            self.assertIn(key, cap["payload"])
+        cap = {}
+        aw.send_webhook("https://api.telegram.org/botSECRET/sendMessage",
+                        alerts, "telegram", telegram_chat_id="42",
+                        _open=self._fake_open(cap))
+        self.assertEqual(cap["payload"]["chat_id"], "42")
+        self.assertLessEqual(len(cap["payload"]["text"]), 4096)
+        with self.assertRaisesRegex(ValueError, "chat id"):
+            aw.send_webhook("https://x.invalid", alerts, "telegram",
+                            _open=self._fake_open({}))
+
+    def test_main_alerts_high_only_by_default(self):
+        import contextlib, io
+        sent = []
+        orig = aw.send_webhook
+        aw.send_webhook = lambda url, alerts, fmt, chat: sent.append(alerts)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = aw.main(["--address", self.OWNER, "--demo",
+                              "examples/sample-logs.json", "--quiet",
+                              "--webhook-url", "https://example.invalid/h"])
+                rc2 = aw.main(["--address", self.OWNER, "--demo",
+                               "examples/sample-logs.json", "--quiet",
+                               "--alert-on", "new",
+                               "--webhook-url", "https://example.invalid/h"])
+        finally:
+            aw.send_webhook = orig
+        self.assertEqual((rc, rc2), (0, 0))
+        self.assertTrue(all(a["risk"] == "high" for a in sent[0]))
+        self.assertGreater(len(sent[1]), len(sent[0]))
+
+    def test_no_new_alert_sends_nothing(self):
+        import contextlib, io
+        sent = []
+        orig = aw.send_webhook
+        aw.send_webhook = lambda *a, **k: sent.append(a)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = aw.main(["--address",
+                              "0x2222222222222222222222222222222222222222",
+                              "--demo", "examples/sample-logs.json",
+                              "--quiet", "--webhook-url",
+                              "https://example.invalid/h"])
+        finally:
+            aw.send_webhook = orig
+        self.assertEqual(rc, 0)
+        self.assertEqual(sent, [])
+
+    def test_delivery_failure_keeps_state_and_hides_token(self):
+        import contextlib, io, tempfile
+        from pathlib import Path
+        orig = aw.send_webhook
+        def boom(*a, **k):
+            raise OSError("connection refused")
+        aw.send_webhook = boom
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                state = Path(td) / "state.json"
+                err = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), \
+                        contextlib.redirect_stderr(err):
+                    rc = aw.main(
+                        ["--address", self.OWNER, "--demo",
+                         "examples/sample-logs.json", "--quiet",
+                         "--state", str(state), "--webhook-format",
+                         "telegram", "--telegram-chat-id", "42",
+                         "--webhook-url",
+                         "https://api.telegram.org/botSECRETTOKEN/sendMessage"])
+                self.assertEqual(rc, 1)
+                self.assertFalse(state.exists())  # retry next run
+                self.assertNotIn("SECRETTOKEN", err.getvalue())
+                self.assertIn("state not saved", err.getvalue())
+        finally:
+            aw.send_webhook = orig
+
+    def test_webhook_misconfig_fails_before_scan(self):
+        for argv in (
+                ["--webhook-format", "telegram",
+                 "--webhook-url", "https://example.invalid/h"],
+                ["--webhook-url", "ftp://example.invalid/h"],
+                ["--webhook-format", "discord"]):
+            with self.assertRaises(SystemExit):
+                aw.main(["--address", self.OWNER, "--demo",
+                         "examples/sample-logs.json", *argv])

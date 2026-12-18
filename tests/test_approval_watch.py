@@ -1,3 +1,4 @@
+import http.client
 import json
 import sys
 import tempfile
@@ -138,3 +139,60 @@ class CliDemoTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FailoverTests(unittest.TestCase):
+    def test_failover_to_second_endpoint(self):
+        def transport(url, payload):
+            if "bad" in url:
+                return {"error": {"message": "specify an address"}}
+            return {"result": hex(42)}
+        client = aw.RpcClient(["http://bad.invalid", "http://good.invalid"],
+                              transport=transport)
+        self.assertEqual(client.block_number(), 42)
+        self.assertEqual(client.url, "http://good.invalid")
+
+    def test_network_retry_then_success(self):
+        attempts = {"n": 0}
+        def transport(url, payload):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise OSError("connection reset")
+            return {"result": hex(7)}
+        client = aw.RpcClient("http://flaky.invalid", transport=transport,
+                              retries=2)
+        self.assertEqual(client.block_number(), 7)
+
+    def test_all_endpoints_fail_raises_with_details(self):
+        client = aw.RpcClient(["http://a.invalid", "http://b.invalid"],
+                              transport=lambda u, p: {"error": {"message": "no"}})
+        with self.assertRaises(aw.RpcError) as ctx:
+            client.block_number()
+        self.assertIn("a.invalid", str(ctx.exception))
+        self.assertIn("b.invalid", str(ctx.exception))
+
+    def test_scan_shrinks_chunk_on_range_cap(self):
+        ranges = []
+        def transport(url, payload):
+            f = int(payload["params"][0]["fromBlock"], 16)
+            t = int(payload["params"][0]["toBlock"], 16)
+            ranges.append(t - f + 1)
+            if t - f + 1 > 125:
+                return {"error": {"message": "ranges over 100 blocks not supported"}}
+            return {"result": [make_log(aw.APPROVAL_TOPIC, hex(5), block=f)]}
+        client = aw.RpcClient("http://capped.invalid", transport=transport)
+        found = aw.scan(client, "base", OWNER, 0, 999, chunk=2000)
+        self.assertEqual(len(found), 8)  # chunk halved 2000->125, 1000/125
+        self.assertTrue(max(ranges[-8:]) <= 125)
+
+
+class IncompleteReadTests(unittest.TestCase):
+    def test_incomplete_read_is_retried_not_crash(self):
+        n = {"c": 0}
+        def transport(url, payload):
+            n["c"] += 1
+            if n["c"] == 1:
+                raise http.client.IncompleteRead(b"partial")
+            return {"result": hex(9)}
+        client = aw.RpcClient("http://x.invalid", transport=transport)
+        self.assertEqual(client.block_number(), 9)

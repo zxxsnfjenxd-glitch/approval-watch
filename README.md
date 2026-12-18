@@ -54,7 +54,14 @@ echo $?   # 2 = a NEW high-risk approval appeared (wire this to your alerter)
 ```
 
 Chains: `ethereum`, `base`, `arbitrum`, `optimism`, `polygon`, `bsc`
-(public RPC defaults; override with `--rpc`). `--allowlist file` lists
+(public RPC defaults with automatic failover between endpoints and
+chunk auto-shrink for free nodes that cap `eth_getLogs` ranges;
+override with `--rpc`).
+
+Live-verified 2026-12-18 on Base mainnet: a real wallet scan
+(2,000-block lookback) decoded an actual on-chain `Approval` event
+end-to-end through the default public endpoints. Other chains use the
+same code path but were not individually live-verified that day. `--allowlist file` lists
 spender addresses you trust (downgraded, never hidden). `--json` for
 machine-readable output.
 

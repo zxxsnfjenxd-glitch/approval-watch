@@ -12,6 +12,7 @@ own wallet should sign (e.g. via Revoke.cash or a block explorer).
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import re
 import sys
@@ -85,13 +86,22 @@ APPROVAL_TOPIC = event_topic("Approval(address,address,uint256)")
 APPROVAL_FOR_ALL_TOPIC = event_topic("ApprovalForAll(address,address,bool)")
 UNLIMITED_THRESHOLD = 1 << 255  # >= this is effectively unlimited
 
+# Public RPC endpoints per chain, tried in order (failover). Free public
+# nodes differ: some reject eth_getLogs without a contract-address filter,
+# some cap the block range -- the client falls over to the next endpoint
+# and scan() shrinks its chunk when a range cap is hit.
 CHAINS = {
-    "ethereum": "https://ethereum-rpc.publicnode.com",
-    "base": "https://base-rpc.publicnode.com",
-    "arbitrum": "https://arbitrum-one-rpc.publicnode.com",
-    "optimism": "https://optimism-rpc.publicnode.com",
-    "polygon": "https://polygon-bor-rpc.publicnode.com",
-    "bsc": "https://bsc-rpc.publicnode.com",
+    "ethereum": ["https://ethereum-rpc.publicnode.com",
+                 "https://eth.drpc.org", "https://cloudflare-eth.com"],
+    "base": ["https://base-rpc.publicnode.com",
+             "https://base.drpc.org", "https://mainnet.base.org"],
+    "arbitrum": ["https://arbitrum-one-rpc.publicnode.com",
+                 "https://arbitrum.drpc.org"],
+    "optimism": ["https://optimism-rpc.publicnode.com",
+                 "https://optimism.drpc.org"],
+    "polygon": ["https://polygon-bor-rpc.publicnode.com",
+                "https://polygon.drpc.org"],
+    "bsc": ["https://bsc-rpc.publicnode.com", "https://bsc.drpc.org"],
 }
 
 _ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
@@ -206,29 +216,66 @@ class RpcError(RuntimeError):
 
 
 class RpcClient:
-    def __init__(self, url: str, transport=None, timeout: float = 30.0):
-        self.url, self.transport, self.timeout = url, transport, timeout
+    """JSON-RPC client with endpoint failover + bounded retries.
+
+    `urls` may be one URL or a list tried in order. A transport failure or
+    an RPC error moves on to the next endpoint (the working one is then
+    preferred for later calls); each endpoint gets `retries` attempts for
+    transient network errors. `transport` (tests) is called as
+    transport(url, payload) -- or transport(payload) for back-compat.
+    """
+
+    def __init__(self, urls, transport=None, timeout: float = 30.0,
+                 retries: int = 2, sleep=None):
+        self.urls = [urls] if isinstance(urls, str) else list(urls)
+        if not self.urls:
+            raise ValueError("at least one RPC URL required")
+        self.transport, self.timeout, self.retries = transport, timeout, retries
+        self._sleep = sleep or (lambda _s: None)
         self._id = 0
+        self.url = self.urls[0]  # last endpoint that answered
+
+    def _send(self, url, payload):
+        if self.transport is not None:
+            try:
+                return self.transport(url, payload)
+            except TypeError:
+                return self.transport(payload)
+        req = urllib.request.Request(
+            url, data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json",
+                     "User-Agent": "approval-watch/0.2"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            return json.loads(r.read().decode())
 
     def call(self, method: str, params: list):
         self._id += 1
-        payload = {"jsonrpc": "2.0", "id": self._id, "method": method, "params": params}
-        if self.transport is not None:
-            resp = self.transport(payload)
-        else:
-            req = urllib.request.Request(
-                self.url, data=json.dumps(payload).encode(),
-                headers={"Content-Type": "application/json",
-                         "User-Agent": "approval-watch/0.1"})
-            try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    resp = json.loads(r.read().decode())
-            except (urllib.error.URLError, TimeoutError, OSError) as e:
-                raise RpcError(f"cannot reach RPC {self.url}: {e}. "
-                               "Try --rpc with another public endpoint.") from e
-        if isinstance(resp, dict) and resp.get("error"):
-            raise RpcError(f"{method}: {resp['error']}")
-        return resp["result"]
+        payload = {"jsonrpc": "2.0", "id": self._id,
+                   "method": method, "params": params}
+        # Start from the endpoint that last worked, then the rest.
+        order = [self.url] + [u for u in self.urls if u != self.url]
+        errors = []
+        for url in order:
+            for attempt in range(self.retries + 1):
+                try:
+                    resp = self._send(url, payload)
+                except (urllib.error.URLError, TimeoutError, OSError,
+                        http.client.HTTPException, ValueError) as e:
+                    errors.append(f"{url}: {e}")
+                    if attempt < self.retries:
+                        self._sleep(0.5 * (attempt + 1))
+                        continue
+                    break  # next endpoint
+                if isinstance(resp, dict) and resp.get("error"):
+                    errors.append(f"{url}: {resp['error']}")
+                    # Demote: don't pay this endpoint's error on every chunk.
+                    self.urls = [u for u in self.urls if u != url] + [url]
+                    break  # RPC-level error: try next endpoint, no retry
+                self.url = url
+                return resp["result"]
+        raise RpcError(f"{method} failed on all endpoints: "
+                       + "; ".join(errors)
+                       + ". Try --rpc with another public endpoint.")
 
     def block_number(self) -> int:
         return _hex_int(self.call("eth_blockNumber", []))
@@ -251,13 +298,26 @@ def chunk_ranges(start: int, end: int, size: int) -> list[tuple[int, int]]:
 
 def scan(client: RpcClient, chain: str, owner: str,
          from_block: int, to_block: int, chunk: int = 2000) -> list[dict]:
+    """Scan in chunks; if every endpoint rejects the range (free nodes cap
+    eth_getLogs ranges, e.g. 100 blocks), halve the chunk and retry the
+    same span instead of failing the whole run."""
     owner = validate_address(owner)
     found = []
-    for lo, hi in chunk_ranges(from_block, to_block, chunk):
-        for log in client.get_logs(owner, lo, hi):
+    lo = from_block
+    while lo <= to_block:
+        hi = min(lo + chunk - 1, to_block)
+        try:
+            logs = client.get_logs(owner, lo, hi)
+        except RpcError:
+            if chunk <= 1:
+                raise
+            chunk = max(1, chunk // 2)
+            continue
+        for log in logs:
             decoded = decode_log(log, chain)
             if decoded and decoded["owner"] == owner:
                 found.append(decoded)
+        lo = hi + 1
     return found
 
 
@@ -324,7 +384,7 @@ def main(argv: list[str] | None = None) -> int:
                   if d and d["owner"] == owner]
         to_block = max((e["block"] for e in events), default=0)
     else:
-        client = RpcClient(args.rpc or CHAINS[args.chain])
+        client = RpcClient([args.rpc] if args.rpc else CHAINS[args.chain])
         to_block = args.to_block if args.to_block is not None else client.block_number()
         if args.from_block is not None:
             from_block = args.from_block

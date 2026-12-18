@@ -376,3 +376,46 @@ class MergeOrderTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             aw.main(["--version"])
         self.assertEqual(cm.exception.code, 0)
+
+
+class TestV050UserFacing(unittest.TestCase):
+    def test_split_multi(self):
+        self.assertEqual(aw._split_multi(["a,b", "c", " d "]),
+                         ["a", "b", "c", "d"])
+
+    def test_fmt_expiry_human(self):
+        self.assertIn("2100-01-01", aw._fmt_expiry(4102444800))
+        self.assertIn("never", aw._fmt_expiry(0))
+        self.assertIn("expired", aw._fmt_expiry(1000000000))
+
+    def test_multi_address_demo_json(self):
+        import contextlib, io, json as _json
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = aw.main(["--address",
+                          "0x1111111111111111111111111111111111111111,"
+                          "0x2222222222222222222222222222222222222222",
+                          "--demo", "examples/sample-logs.json", "--json"])
+        self.assertEqual(rc, 0)
+        data = _json.loads(buf.getvalue())
+        self.assertEqual(len(data["results"]), 2)
+        self.assertEqual(len(data["results"][0]["active"]), 4)
+        self.assertEqual(len(data["results"][1]["active"]), 0)
+
+    def test_quiet_and_fail_on_high(self):
+        import contextlib, io
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = aw.main(["--address",
+                          "0x1111111111111111111111111111111111111111",
+                          "--demo", "examples/sample-logs.json",
+                          "--quiet", "--fail-on-high"])
+        self.assertEqual(rc, 2)
+        self.assertIn("revoke.cash", buf.getvalue())
+
+    def test_unknown_chain_rejected(self):
+        with self.assertRaises(SystemExit):
+            aw.main(["--address",
+                     "0x1111111111111111111111111111111111111111",
+                     "--chain", "solana", "--demo",
+                     "examples/sample-logs.json"])

@@ -5,7 +5,7 @@
 collection-wide) plus Permit2 `Approval` / `Permit` / `Lockdown`
 events, flags unlimited and NFT-wide approvals, and — with a local
 state file — only alerts when a **new** risky approval appears. Built
-to run unattended on cron. (v0.4.0)
+to run unattended on cron. (v0.5.0)
 
 No private keys. No signing. No account. No dependencies (Python 3.10+
 standard library only). It never revokes anything: revoking is a
@@ -34,7 +34,25 @@ transaction only your own wallet should sign.
 - Honest limits: this is a niche free tool. Free tools usually earn $0
   directly; the asset is users/reputation plus the paid tier below.
 
-## Quick start
+## Quick start (30 seconds)
+
+One file, no install, no dependencies (Python 3.10+):
+
+```bash
+curl -O https://raw.githubusercontent.com/zxxsnfjenxd-glitch/approval-watch/main/approval_watch.py
+
+# Watch ALL your wallets on ALL supported chains in one run:
+python3 approval_watch.py \
+  --address 0xYourMainWallet,0xYourHotWallet \
+  --chain all \
+  --state ~/.approval-watch/state.json --quiet --fail-on-high
+echo $?   # 2 = a NEW high-risk approval appeared; 0 = nothing new
+```
+
+First run audits the last 50,000 blocks per chain and remembers what it
+saw; later runs only report what is **new**. For a first full audit of an
+old wallet, widen it once: `--lookback 1000000` (slower; progress is
+printed while scanning). `--quiet` is cron mode: silence means all clear.
 
 Offline demo (no network, sample data):
 
@@ -71,11 +89,32 @@ machine-readable output.
 Cron example (hourly, alert only on new high-risk):
 
 ```cron
-0 * * * * cd /path/to/approval-watch && python3 approval_watch.py \
-  --address 0xYourWallet --state ~/.approval-watch/state.json \
-  --fail-on-high >> ~/.approval-watch/log.txt 2>&1 || \
-  echo "new high-risk approval" | mail -s approval-watch you@example.com
+0 * * * * python3 ~/approval_watch.py \
+  --address 0xYourMainWallet,0xYourHotWallet --chain all \
+  --state ~/.approval-watch/state.json --quiet --fail-on-high \
+  >> ~/.approval-watch/log.txt 2>&1 || \
+  echo "new high-risk approval - see ~/.approval-watch/log.txt" | \
+  mail -s approval-watch you@example.com
 ```
+
+## FAQ
+
+- **Is it safe?** It only reads public chain data (`eth_getLogs`). It
+  never asks for keys, never signs, never connects to your wallet.
+- **How is this different from Revoke.cash?** Revoke.cash is where you
+  go to *revoke*; it is manual and per-wallet. This is the smoke alarm:
+  self-hosted, scheduled, multi-wallet/multi-chain, and it only speaks
+  when a *new* risky approval appears -- including one a phishing site
+  tricked you into signing yesterday.
+- **It flagged a spender I trust.** Put the address in a file and pass
+  `--allowlist trusted.txt`; it is downgraded, never hidden.
+- **A scan is slow.** Public RPCs cap `eth_getLogs` ranges; the tool
+  fails over between endpoints and shrinks chunks automatically, and
+  prints progress. For big first audits, pass your own `--rpc` URL
+  (single-chain runs) from any provider.
+- **What does HIGH mean?** "Look at this now", not "this is a scam".
+  Unlimited allowances and NFT-wide approvals are the ones that drain
+  wallets when a spender contract is later exploited.
 
 ## What it does / doesn't do
 
@@ -128,22 +167,6 @@ python3 -m unittest discover -s tests -v
 4. Later options: allowlist/risk data feed, team wallets,
    multi-wallet/multi-chain single run.
 
-## Steps that need the owner （将来哪一步需要用户）
-
-v0.3 is published at github.com/zxxsnfjenxd-glitch/approval-watch
-(owner-approved 2026-12-18). The v0.4.0 changes in this directory are
-prepared locally and **not pushed**. In order, when/if we proceed:
-
-1. **Approve pushing** v0.4.0 (one approval; files are ready locally).
-2. ~~Provide a crypto receiving address~~ — done, see Support below.
-   only when actually publishing, and only an address the owner
-   controls. (Per owner's rule: payout details come when there's
-   something to receive.)
-3. **Approve any hosted deployment / public announcement** before it
-   happens; no accounts are registered and nobody is contacted
-   without that approval.
-
-Until then: iterate locally, keep tests green.
 
 AI disclosure: this tool was built with AI assistance; review before
 relying on it for security decisions.

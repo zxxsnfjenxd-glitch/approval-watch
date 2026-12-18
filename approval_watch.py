@@ -23,7 +23,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 
 # ---------------------------------------------------------------- keccak-256
 # Pure-Python Keccak-256 (Ethereum flavour, 0x01 padding -- not NIST SHA3).
@@ -104,6 +104,12 @@ ALL_TOPICS = [APPROVAL_TOPIC, APPROVAL_FOR_ALL_TOPIC,
 UNLIMITED_THRESHOLD = 1 << 255  # >= this is effectively unlimited
 PERMIT2_UNLIMITED = (1 << 160) - 1  # uint160 max
 ZERO_ADDRESS = "0x" + "0" * 40
+PERMIT2_ADDRESS = "0x000000000022d473030f116ddee9f6b43ac78ba3"
+EXPLORERS = {
+    "ethereum": "https://etherscan.io", "base": "https://basescan.org",
+    "arbitrum": "https://arbiscan.io", "optimism": "https://optimistic.etherscan.io",
+    "polygon": "https://polygonscan.com", "bsc": "https://bscscan.com",
+}
 
 # Public RPC endpoints per chain, tried in order (failover). Free public
 # nodes differ: some reject eth_getLogs without a contract-address filter,
@@ -402,7 +408,8 @@ def chunk_ranges(start: int, end: int, size: int) -> list[tuple[int, int]]:
 
 
 def scan(client: RpcClient, chain: str, owner: str,
-         from_block: int, to_block: int, chunk: int = 2000) -> list[dict]:
+         from_block: int, to_block: int, chunk: int = 2000,
+         progress: bool = False) -> list[dict]:
     """Scan in chunks; if every endpoint rejects the range (free nodes cap
     eth_getLogs ranges, e.g. 100 blocks), halve the chunk and retry the
     same span instead of failing the whole run."""
@@ -423,6 +430,14 @@ def scan(client: RpcClient, chain: str, owner: str,
             if decoded and decoded["owner"] == owner:
                 found.append(decoded)
         lo = hi + 1
+        if progress:
+            done = min(lo - from_block, to_block - from_block + 1)
+            total = to_block - from_block + 1
+            print(f"\rscanning {chain}: {done:,}/{total:,} blocks "
+                  f"({done * 100 // max(total,1)}%)", end="",
+                  file=sys.stderr, flush=True)
+    if progress:
+        print(file=sys.stderr)
     return found
 
 
@@ -463,13 +478,34 @@ def load_allowlist(path: Path | None) -> set[str]:
 
 
 # ---------------------------------------------------------------------- CLI
+def _fmt_expiry(exp) -> str:
+    """Epoch -> '2027-03-01 (in 412d)' so a human can judge standing risk."""
+    if not exp:
+        return "never (no expiration set)"
+    try:
+        import datetime
+        dt = datetime.datetime.fromtimestamp(int(exp), datetime.timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return f"epoch {exp}"
+    days = int((int(exp) - time.time()) // 86400)
+    rel = f"in {days}d" if days >= 0 else f"{-days}d ago (expired)"
+    return f"{dt:%Y-%m-%d} ({rel})"
+
+
+def _split_multi(values: list[str]) -> list[str]:
+    out: list[str] = []
+    for v in values:
+        out += [x.strip() for x in v.split(",") if x.strip()]
+    return out
+
+
 def _fmt(a: dict) -> str:
     amount = ("UNLIMITED" if is_unlimited(a) else
               "ALL (NFT)" if a["kind"] == "approval_for_all" else
               f"NFT #{a.get('token_id')}" if a["kind"] == "erc721" else
               str(a["value"]))
     if a["kind"] == "permit2":
-        amount += f" via Permit2 exp={a.get('expiration')}"
+        amount += f" via Permit2, expires {_fmt_expiry(a.get('expiration'))}"
     return (f"[{a['risk'].upper():6}] {a['chain']} token={a['token']} "
             f"spender={a['spender']} amount={amount} block={a['block']}\n"
             f"         " + "; ".join(a["reasons"]))
@@ -477,10 +513,14 @@ def _fmt(a: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
-        description="Watch-only EVM approval monitor. No keys, no signing.")
-    p.add_argument("--address", required=True, help="wallet address to watch")
-    p.add_argument("--chain", default="ethereum", choices=sorted(CHAINS))
-    p.add_argument("--rpc", help="override RPC URL (any public endpoint)")
+        description="Watch-only EVM approval monitor. No keys, no signing. "
+                    "One run can watch many wallets on many chains.")
+    p.add_argument("--address", required=True, action="append",
+                   help="wallet to watch; repeat or comma-separate for several")
+    p.add_argument("--chain", action="append", default=None,
+                   help="chain name; repeat/comma-separate, or 'all' "
+                        f"({', '.join(sorted(CHAINS))}; default ethereum)")
+    p.add_argument("--rpc", help="override RPC URL (single-chain runs only)")
     p.add_argument("--lookback", type=int, default=50_000,
                    help="blocks to scan back on first run (default 50000)")
     p.add_argument("--from-block", type=int)
@@ -493,6 +533,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--demo", type=Path,
                    help="offline: decode sample eth_getLogs JSON instead of RPC")
     p.add_argument("--json", action="store_true", dest="as_json")
+    p.add_argument("--quiet", action="store_true",
+                   help="cron mode: print only NEW approvals (nothing if none)")
     p.add_argument("--fail-on-high", action="store_true",
                    help="exit 2 if a NEW high-risk approval is found (for cron)")
     p.add_argument("--version", action="version",
@@ -504,66 +546,99 @@ def main(argv: list[str] | None = None) -> int:
             and args.from_block > args.to_block):
         p.error("--from-block must not exceed --to-block")
 
-    owner = validate_address(args.address)
+    owners = list(dict.fromkeys(validate_address(a)
+                                  for a in _split_multi(args.address)))
+    chain_names = _split_multi(args.chain) if args.chain else ["ethereum"]
+    if chain_names == ["all"]:
+        chain_names = sorted(CHAINS)
+    bad = [c for c in chain_names if c not in CHAINS]
+    if bad:
+        p.error(f"unknown chain(s): {', '.join(bad)} "
+                f"(choose from {', '.join(sorted(CHAINS))}, or all)")
+    if args.rpc and len(chain_names) > 1:
+        p.error("--rpc only makes sense with a single --chain")
+
+    if args.demo and len(chain_names) > 1:
+        print("note: --demo sample logs are single-chain; "
+              f"using {chain_names[0]} only", file=sys.stderr)
+        chain_names = chain_names[:1]
     allowlist = load_allowlist(args.allowlist)
     state = load_state(args.state)
-    cursor = f"{args.chain}|{owner}"
+    results, any_new_high = [], False
 
-    if args.demo:
-        raw = json.loads(args.demo.read_text())
-        events = [d for d in (decode_log(x, args.chain) for x in raw)
-                  if d and d["owner"] == owner]
-        to_block = max((e["block"] for e in events), default=0)
-    else:
-        client = RpcClient([args.rpc] if args.rpc else CHAINS[args.chain])
-        to_block = args.to_block if args.to_block is not None else client.block_number()
-        if args.from_block is not None:
-            from_block = args.from_block
-        elif cursor in state["last_block"]:
-            from_block = state["last_block"][cursor] + 1
-        else:
-            from_block = max(0, to_block - args.lookback + 1)
-        events = scan(client, args.chain, owner, from_block, to_block, args.chunk)
+    for chain in chain_names:
+        for owner in owners:
+            cursor = f"{chain}|{owner}"
+            if args.demo:
+                raw = json.loads(args.demo.read_text())
+                events = [d for d in (decode_log(x, chain) for x in raw)
+                          if d and d["owner"] == owner]
+                to_block = max((e["block"] for e in events), default=0)
+                from_block = min((e["block"] for e in events), default=0)
+            else:
+                client = RpcClient([args.rpc] if args.rpc else CHAINS[chain])
+                to_block = (args.to_block if args.to_block is not None
+                            else client.block_number())
+                if args.from_block is not None:
+                    from_block = args.from_block
+                elif cursor in state["last_block"]:
+                    from_block = state["last_block"][cursor] + 1
+                else:
+                    from_block = max(0, to_block - args.lookback + 1)
+                events = scan(client, chain, owner, from_block, to_block,
+                              args.chunk,
+                              progress=not (args.quiet or args.as_json)
+                              ) if from_block <= to_block else []
 
-    # Merge with remembered approvals so a resumed scan still reports the
-    # full active set, then diff for what is genuinely new.
-    merged = merge_events(state["approvals"], events)
-    # Permit2 allowances expire silently (no event): drop remembered
-    # entries that have since expired instead of listing them forever.
-    merged = {k: v for k, v in merged.items() if is_active(v)}
-    current = {k: v for k, v in merged.items()
-               if v["chain"] == args.chain and v["owner"] == owner}
-    new = [assess(a, allowlist) for a in diff_new(state["approvals"], current)]
-    active = sorted((assess(a, allowlist) for a in current.values()),
-                    key=lambda x: -x["score"])
-
+            merged = merge_events(state["approvals"], events)
+            merged = {k: v for k, v in merged.items() if is_active(v)}
+            current = {k: v for k, v in merged.items()
+                       if v["chain"] == chain and v["owner"] == owner}
+            new = [assess(a, allowlist)
+                   for a in diff_new(state["approvals"], current)]
+            active = sorted((assess(a, allowlist) for a in current.values()),
+                            key=lambda x: -x["score"])
+            any_new_high |= any(a["risk"] == "high" for a in new)
+            if args.state:
+                state["approvals"] = merged
+                state["last_block"][cursor] = max(
+                    state["last_block"].get(cursor, 0), to_block)
+            results.append({"address": owner, "chain": chain,
+                            "from_block": from_block, "to_block": to_block,
+                            "new": new, "active": active})
     if args.state:
-        state["approvals"] = merged
-        # Never move the cursor backwards (e.g. a --demo run or a manual
-        # --to-block against a live state file would rescan/skip ranges).
-        state["last_block"][cursor] = max(
-            state["last_block"].get(cursor, 0), to_block)
         save_state(args.state, state)
 
     if args.as_json:
-        print(json.dumps({"address": owner, "chain": args.chain,
-                          "to_block": to_block, "new": new, "active": active},
-                         indent=2))
+        # Single wallet+chain keeps the original flat shape for scripts.
+        print(json.dumps(results[0] if len(results) == 1
+                         else {"results": results}, indent=2))
     else:
-        print(f"approval-watch  {args.chain}  {owner}  up to block {to_block}")
-        print(f"active approvals: {len(active)}   new since last run: {len(new)}")
-        for a in new:
-            print("NEW " + _fmt(a))
-        for a in active:
-            if a not in new:
-                print("    " + _fmt(a))
-        if not active:
-            print("No active approvals found in the scanned window. "
-                  "Note: approvals granted before the window are not seen; "
-                  "widen --lookback for a first full audit.")
-    if args.fail_on_high and any(a["risk"] == "high" for a in new):
-        return 2
-    return 0
+        for r in results:
+            new, active = r["new"], r["active"]
+            if args.quiet and not new:
+                continue
+            hi = sum(1 for a in active if a["risk"] == "high")
+            print(f"approval-watch  {r['chain']}  {r['address']}  "
+                  f"blocks {r['from_block']}-{r['to_block']}")
+            print(f"active approvals: {len(active)} ({hi} high)   "
+                  f"new since last run: {len(new)}")
+            for a in new:
+                print("NEW " + _fmt(a))
+            if not args.quiet:
+                for a in active:
+                    if a not in new:
+                        print("    " + _fmt(a))
+                if not active:
+                    print("No active approvals found in the scanned window. "
+                          "Note: approvals granted before the window are not "
+                          "seen; widen --lookback for a first full audit.")
+            if any(a["risk"] == "high" for a in active):
+                print("To revoke: open https://revoke.cash (connect the "
+                      "wallet, pick this chain) or check the spender on "
+                      f"{EXPLORERS[r['chain']]}/address/  -- this tool "
+                      "never signs anything for you.")
+    return 2 if (args.fail_on_high and any_new_high) else 0
 
 
 if __name__ == "__main__":

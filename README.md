@@ -1,17 +1,20 @@
 # approval-watch
 
 **Watch-only EVM token-approval monitor.** It scans a wallet's
-`Approval` / `ApprovalForAll` events, flags unlimited and NFT-wide
-approvals, and — with a local state file — only alerts when a **new**
-risky approval appears. Built to run unattended on cron.
+`Approval` / `ApprovalForAll` events (ERC-20, ERC-721 single-token and
+collection-wide) plus Permit2 `Approval` / `Permit` / `Lockdown`
+events, flags unlimited and NFT-wide approvals, and — with a local
+state file — only alerts when a **new** risky approval appears. Built
+to run unattended on cron. (v0.4.0)
 
 No private keys. No signing. No account. No dependencies (Python 3.10+
 standard library only). It never revokes anything: revoking is a
 transaction only your own wallet should sign.
 
-> 中文简介：只读监控你钱包的代币授权（approve）。发现新的无限授权 /
-> NFT 全授权就告警，适合挂定时任务。不需要私钥、不签名、不注册账号。
-> 它只报警不代操作——撤销授权请用自己钱包在 Revoke.cash 或区块浏览器上签。
+> 中文简介：只读监控你钱包的代币授权（approve，含 ERC-721 单枚授权与
+> Permit2 授权）。发现新的无限授权 / NFT 全授权就告警，适合挂定时任务。
+> 不需要私钥、不签名、不注册账号。它只报警不代操作——撤销授权请用自己
+> 钱包在 Revoke.cash 或区块浏览器上签。
 
 ## Why this exists (demand check, 2026-12-18)
 
@@ -76,17 +79,29 @@ Cron example (hourly, alert only on new high-risk):
 
 ## What it does / doesn't do
 
-- ✅ Decodes ERC-20 `Approval` and NFT `ApprovalForAll` events via
-  `eth_getLogs` (chunked; pure-Python Keccak-256, zero dependencies).
+- ✅ Decodes ERC-20 `Approval`, ERC-721 single-token `Approval`
+  (indexed tokenId — v0.3 misread these as zero-value ERC-20, i.e.
+  invisible and acting as a revoke), NFT `ApprovalForAll`, and
+  Permit2 `Approval` / `Permit` / `Lockdown` via `eth_getLogs`
+  (chunked; pure-Python Keccak-256, zero dependencies). A Permit2
+  signature that was submitted on-chain emits `Permit`, so it is seen.
 - ✅ Collapses events to the *current* allowance per token/spender —
-  a later revoke (value 0) clears the entry.
-- ✅ Risk scoring: unlimited / ApprovalForAll to a non-allowlisted
-  spender = high; finite = medium; allowlisted = downgraded but listed.
-- ✅ State diff: new approvals and allowance *increases* are reported;
-  unchanged ones stay quiet.
+  a later revoke (value 0), ERC-721 re-approval to the zero address,
+  or a Permit2 `Lockdown` clears the entry; expired Permit2
+  allowances (which expire silently, no event) are pruned each run.
+- ✅ Risk scoring: unlimited (incl. Permit2 uint160-max) /
+  ApprovalForAll to a non-allowlisted spender = high; ERC-721
+  single-token and finite allowances = medium (Permit2 expiration
+  over a year out scores extra); allowlisted = downgraded but listed.
+- ✅ State diff: new approvals, allowance *increases*, ERC-721
+  re-approval to a different spender, and Permit2 expiration
+  extensions are reported; unchanged ones stay quiet. State writes
+  are atomic and the block cursor never moves backwards.
 - ❌ Does not see approvals granted before your first scan window
-  (widen `--lookback` for the first audit), Permit/Permit2 signatures
-  that never emitted an `Approval` event, or non-EVM chains.
+  (widen `--lookback` for the first audit), signatures never
+  submitted on-chain, ERC-721 approvals silently cleared by a
+  `Transfer` of the NFT (the stale entry stays listed until a new
+  approval event for that tokenId), or non-EVM chains.
 - ❌ Not a security guarantee and not financial advice. Verify before
   revoking; a "high" flag means "look at this", not "this is a scam".
 
@@ -99,7 +114,8 @@ python3 -m unittest discover -s tests -v
 ## Monetization path （变现路径）
 
 1. **Free open-source core** (this repo) → users, stars, reputation.
-2. **Crypto donations**: a USDC/USDT tip address in the README.
+2. **Crypto donations**: a USDC/USDT tip address in the README
+   (see Support section below — crypto only, no fiat rail).
    README tip jars for OSS are an established pattern (e.g.
    https://shieldz.cash/for-open-source describes non-custodial
    README donate links settling straight to the maintainer's wallet).
@@ -109,16 +125,17 @@ python3 -m unittest discover -s tests -v
    billed in USDC (crypto-only, no card/KYC payout rail needed on our
    side). The self-hosted CLI stays free; hosting + alerting is the
    convenience people pay for.
-4. Later options: allowlist/risk data feed, team wallets, Permit2
-   coverage as a paid tier.
+4. Later options: allowlist/risk data feed, team wallets,
+   multi-wallet/multi-chain single run.
 
 ## Steps that need the owner （将来哪一步需要用户）
 
-Nothing is published yet. In order, when/if we choose to proceed:
+v0.3 is published at github.com/zxxsnfjenxd-glitch/approval-watch
+(owner-approved 2026-12-18). The v0.4.0 changes in this directory are
+prepared locally and **not pushed**. In order, when/if we proceed:
 
-1. **Approve publishing** this directory to the owner's GitHub
-   (one approval; all files are prepared locally).
-2. **Provide a crypto receiving address** for the donation line —
+1. **Approve pushing** v0.4.0 (one approval; files are ready locally).
+2. ~~Provide a crypto receiving address~~ — done, see Support below.
    only when actually publishing, and only an address the owner
    controls. (Per owner's rule: payout details come when there's
    something to receive.)
@@ -126,7 +143,23 @@ Nothing is published yet. In order, when/if we choose to proceed:
    happens; no accounts are registered and nobody is contacted
    without that approval.
 
-Until then: iterate locally, add chains/Permit2, keep tests green.
+Until then: iterate locally, keep tests green.
+
+AI disclosure: this tool was built with AI assistance; review before
+relying on it for security decisions.
+
+## Support / Donations 捐赠支持
+
+If this tool saved you time or money, a crypto tip is welcome — it
+funds further maintenance. / 如果这个工具帮你省了时间或钱，欢迎加密
+货币打赏，支持后续维护。
+
+- **USDC / USDT on Base** (EVM): `0xA1F1941506de0ba53f35EEF613EEB40AB5a38CAf`
+- **USDT on TRON (TRC-20)**: `TDu5so5PQ1myMa8BCm77onFMkUWFXh3ie2`
+
+Please double-check the chain before sending — funds sent on the
+wrong chain may be unrecoverable. / 发送前请核对链，错链转账可能
+无法找回。
 
 ## License
 

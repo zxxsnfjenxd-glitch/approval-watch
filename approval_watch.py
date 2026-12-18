@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """approval-watch: watch-only EVM token-approval monitor (stdlib only).
 
-Scans Approval / ApprovalForAll events for a wallet you own (or watch),
-flags unlimited / NFT-wide approvals, and diffs against a local state file
-so it can run on cron and only speak up when something NEW and risky appears.
+Scans Approval / ApprovalForAll events (ERC-20, ERC-721 single-token and
+collection-wide) plus Permit2 Approval / Permit / Lockdown events for a
+wallet you own (or watch), flags unlimited / NFT-wide approvals, and diffs
+against a local state file so it can run on cron and only speak up when
+something NEW and risky appears.
 
 No private keys. No signing. No account. Read-only JSON-RPC eth_getLogs.
 It never revokes anything for you -- revoking is a transaction only your
@@ -16,9 +18,12 @@ import http.client
 import json
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+VERSION = "0.4.0"
 
 # ---------------------------------------------------------------- keccak-256
 # Pure-Python Keccak-256 (Ethereum flavour, 0x01 padding -- not NIST SHA3).
@@ -84,7 +89,21 @@ def event_topic(signature: str) -> str:
 
 APPROVAL_TOPIC = event_topic("Approval(address,address,uint256)")
 APPROVAL_FOR_ALL_TOPIC = event_topic("ApprovalForAll(address,address,bool)")
+# Permit2 AllowanceTransfer events: owner/token/spender are all indexed and
+# the amount is uint160 with a uint48 expiration. A signed Permit that is
+# submitted on-chain emits Permit, so signature-granted allowances ARE
+# visible here once used -- only never-submitted signatures are not.
+PERMIT2_APPROVAL_TOPIC = event_topic(
+    "Approval(address,address,address,uint160,uint48)")
+PERMIT2_PERMIT_TOPIC = event_topic(
+    "Permit(address,address,address,uint160,uint48,uint48)")
+PERMIT2_LOCKDOWN_TOPIC = event_topic("Lockdown(address,address,address)")
+ALL_TOPICS = [APPROVAL_TOPIC, APPROVAL_FOR_ALL_TOPIC,
+              PERMIT2_APPROVAL_TOPIC, PERMIT2_PERMIT_TOPIC,
+              PERMIT2_LOCKDOWN_TOPIC]
 UNLIMITED_THRESHOLD = 1 << 255  # >= this is effectively unlimited
+PERMIT2_UNLIMITED = (1 << 160) - 1  # uint160 max
+ZERO_ADDRESS = "0x" + "0" * 40
 
 # Public RPC endpoints per chain, tried in order (failover). Free public
 # nodes differ: some reject eth_getLogs without a contract-address filter,
@@ -144,43 +163,107 @@ def decode_log(log: dict, chain: str) -> dict | None:
         "tx": log.get("transactionHash"),
     }
     data = log.get("data") or "0x0"
-    if topic0 == APPROVAL_TOPIC:
+    if topic0 == APPROVAL_TOPIC and len(topics) >= 4:
+        # ERC-721 Approval(owner, approved, tokenId): tokenId is indexed
+        # and data is empty. Treating this as ERC-20 read value 0 -- the
+        # single-NFT approval was invisible AND acted as a revoke of any
+        # remembered ERC-20 entry for the same token/spender.
+        base.update(kind="erc721", token_id=_hex_int(topics[3]),
+                    value=0 if base["spender"] == ZERO_ADDRESS else 1)
+    elif topic0 == APPROVAL_TOPIC:
         base.update(kind="erc20", value=_hex_int(data))
     elif topic0 == APPROVAL_FOR_ALL_TOPIC:
         base.update(kind="approval_for_all", value=1 if _hex_int(data) else 0)
+    elif topic0 in (PERMIT2_APPROVAL_TOPIC, PERMIT2_PERMIT_TOPIC,
+                    PERMIT2_LOCKDOWN_TOPIC):
+        if len(topics) < 4:
+            return None
+        # topics: owner, token, spender; emitting contract is Permit2.
+        base.update(kind="permit2", contract=base["token"],
+                    token=_topic_address(topics[2]),
+                    spender=_topic_address(topics[3]))
+        if topic0 == PERMIT2_LOCKDOWN_TOPIC:
+            base.update(value=0, expiration=0)
+        else:
+            words = [data[2 + i * 64:2 + (i + 1) * 64]
+                     for i in range(3)] if data.startswith("0x") else []
+            if len(words) < 2 or not words[1]:
+                return None  # malformed: amount+expiration must be present
+            base.update(value=int(words[0] or "0", 16),
+                        expiration=int(words[1], 16))
+            if topic0 == PERMIT2_PERMIT_TOPIC and words[2]:
+                base["nonce"] = int(words[2], 16)
     else:
         return None
     return base
 
 
-def is_active(approval: dict) -> bool:
-    return approval["value"] > 0
+def is_expired(approval: dict, now: float | None = None) -> bool:
+    """Permit2 allowances die at their expiration with no event emitted,
+    so remembered state must be re-checked against the clock each run."""
+    if approval.get("kind") != "permit2":
+        return False
+    return approval.get("expiration", 0) <= (time.time() if now is None else now)
+
+
+def is_active(approval: dict, now: float | None = None) -> bool:
+    return (approval["value"] > 0
+            and approval.get("spender") != ZERO_ADDRESS
+            and not is_expired(approval, now))
 
 
 def is_unlimited(approval: dict) -> bool:
-    return approval["kind"] == "erc20" and approval["value"] >= UNLIMITED_THRESHOLD
+    if approval["kind"] == "erc20":
+        return approval["value"] >= UNLIMITED_THRESHOLD
+    if approval["kind"] == "permit2":
+        return approval["value"] >= PERMIT2_UNLIMITED
+    return False
 
 
 def approval_key(a: dict) -> str:
+    if a["kind"] == "erc721":
+        # One approved address per tokenId: a re-approval to someone else
+        # (or to the zero address) replaces the previous entry, so the
+        # spender must not be part of the key.
+        return (f"{a['chain']}|{a['token']}|{a['owner']}|erc721"
+                f"|{a.get('token_id')}")
+    if a["kind"] == "permit2":
+        return (f"{a['chain']}|{a['token']}|{a['owner']}|{a['spender']}"
+                f"|permit2|{a.get('contract', '')}")
     return f"{a['chain']}|{a['token']}|{a['owner']}|{a['spender']}|{a['kind']}"
 
 
-def assess(a: dict, allowlist: set[str] | None = None) -> dict:
+def assess(a: dict, allowlist: set[str] | None = None,
+           now: float | None = None) -> dict:
     """Attach risk level + reasons. Allowlisted spenders are downgraded,
     never hidden: a trusted contract can still be exploited later."""
     allowlist = allowlist or set()
     reasons, score = [], 0
-    if not is_active(a):
-        return {**a, "risk": "none", "score": 0, "reasons": ["revoked / zero allowance"]}
+    if not is_active(a, now):
+        why = ("Permit2 allowance expired" if is_expired(a, now)
+               else "revoked / zero allowance")
+        return {**a, "risk": "none", "score": 0, "reasons": [why]}
     if a["kind"] == "approval_for_all":
         score += 70
         reasons.append("ApprovalForAll: operator can move the whole NFT collection")
+    elif a["kind"] == "erc721":
+        score += 50
+        reasons.append(f"ERC-721 approval: spender can move NFT "
+                       f"#{a.get('token_id')} from this collection")
     elif is_unlimited(a):
         score += 70
-        reasons.append("unlimited ERC-20 allowance (covers future balance too)")
+        label = "Permit2" if a["kind"] == "permit2" else "ERC-20"
+        reasons.append(f"unlimited {label} allowance (covers future balance too)")
     else:
         score += 20
-        reasons.append("finite ERC-20 allowance")
+        label = "Permit2" if a["kind"] == "permit2" else "ERC-20"
+        reasons.append(f"finite {label} allowance")
+    if a["kind"] == "permit2":
+        now = time.time() if now is None else now
+        if a.get("expiration", 0) > now + 365 * 86400:
+            score += 10
+            reasons.append("Permit2 expiration is over a year out "
+                           "(effectively standing permission)")
     if a["spender"] in allowlist:
         score = max(5, score - 50)
         reasons.append("spender is on your allowlist (downgraded, still listed)")
@@ -200,12 +283,35 @@ def latest_active(approvals: list[dict]) -> dict[str, dict]:
     return {k: v for k, v in latest.items() if is_active(v)}
 
 
+def merge_events(remembered: dict[str, dict],
+                 events: list[dict]) -> dict[str, dict]:
+    """Apply a scan window's events, in chain order, onto remembered state.
+
+    Order matters: revoke-then-reapprove inside one window must end up
+    ACTIVE (and diff as new), while approve-then-revoke must clear a
+    remembered entry. Collapsing to latest-active first and then deleting
+    every revoked key got the first case wrong and silently dropped the
+    re-approval."""
+    merged = dict(remembered)
+    for a in sorted(events, key=lambda x: (x["block"], x["log_index"])):
+        if is_active(a):
+            merged[approval_key(a)] = a
+        else:
+            merged.pop(approval_key(a), None)
+    return merged
+
+
 def diff_new(previous: dict[str, dict], current: dict[str, dict]) -> list[dict]:
     """Approvals that are new, or whose allowance grew, since last run."""
     out = []
     for key, cur in current.items():
         prev = previous.get(key)
-        if prev is None or cur["value"] > prev.get("value", 0):
+        if (prev is None or cur["value"] > prev.get("value", 0)
+                # ERC-721 re-approved to a different spender, or a Permit2
+                # allowance whose expiration was pushed out: same amount,
+                # still a new grant worth alerting on.
+                or cur.get("spender") != prev.get("spender")
+                or cur.get("expiration", 0) > prev.get("expiration", 0)):
             out.append(cur)
     return sorted(out, key=lambda x: (x["block"], x["log_index"]))
 
@@ -244,7 +350,7 @@ class RpcClient:
         req = urllib.request.Request(
             url, data=json.dumps(payload).encode(),
             headers={"Content-Type": "application/json",
-                     "User-Agent": "approval-watch/0.2"})
+                     "User-Agent": f"approval-watch/{VERSION}"})
         with urllib.request.urlopen(req, timeout=self.timeout) as r:
             return json.loads(r.read().decode())
 
@@ -283,8 +389,7 @@ class RpcClient:
     def get_logs(self, owner: str, from_block: int, to_block: int) -> list[dict]:
         return self.call("eth_getLogs", [{
             "fromBlock": hex(from_block), "toBlock": hex(to_block),
-            "topics": [[APPROVAL_TOPIC, APPROVAL_FOR_ALL_TOPIC],
-                       address_topic(owner)],
+            "topics": [ALL_TOPICS, address_topic(owner)],
         }]) or []
 
 
@@ -324,13 +429,28 @@ def scan(client: RpcClient, chain: str, owner: str,
 # -------------------------------------------------------------------- state
 def load_state(path: Path | None) -> dict:
     if path and path.exists():
-        return json.loads(path.read_text())
+        try:
+            state = json.loads(path.read_text())
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise ValueError(
+                f"state file {path} is corrupt ({e}); move it aside and "
+                "re-run with a wide --lookback to rebuild it") from e
+        if not isinstance(state, dict) or "approvals" not in state \
+                or "last_block" not in state:
+            raise ValueError(
+                f"state file {path} has an unexpected shape; move it aside "
+                "and re-run with a wide --lookback to rebuild it")
+        return state
     return {"version": 1, "approvals": {}, "last_block": {}}
 
 
 def save_state(path: Path, state: dict) -> None:
+    # Atomic replace: a crash mid-write must not corrupt the only record
+    # of what was already seen (corruption forces a wide rescan).
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n")
+    tmp.replace(path)
 
 
 def load_allowlist(path: Path | None) -> set[str]:
@@ -345,7 +465,11 @@ def load_allowlist(path: Path | None) -> set[str]:
 # ---------------------------------------------------------------------- CLI
 def _fmt(a: dict) -> str:
     amount = ("UNLIMITED" if is_unlimited(a) else
-              "ALL (NFT)" if a["kind"] == "approval_for_all" else str(a["value"]))
+              "ALL (NFT)" if a["kind"] == "approval_for_all" else
+              f"NFT #{a.get('token_id')}" if a["kind"] == "erc721" else
+              str(a["value"]))
+    if a["kind"] == "permit2":
+        amount += f" via Permit2 exp={a.get('expiration')}"
     return (f"[{a['risk'].upper():6}] {a['chain']} token={a['token']} "
             f"spender={a['spender']} amount={amount} block={a['block']}\n"
             f"         " + "; ".join(a["reasons"]))
@@ -371,7 +495,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--json", action="store_true", dest="as_json")
     p.add_argument("--fail-on-high", action="store_true",
                    help="exit 2 if a NEW high-risk approval is found (for cron)")
+    p.add_argument("--version", action="version",
+                   version=f"approval-watch {VERSION}")
     args = p.parse_args(argv)
+    if args.lookback <= 0 or args.chunk <= 0:
+        p.error("--lookback and --chunk must be positive")
+    if (args.from_block is not None and args.to_block is not None
+            and args.from_block > args.to_block):
+        p.error("--from-block must not exceed --to-block")
 
     owner = validate_address(args.address)
     allowlist = load_allowlist(args.allowlist)
@@ -396,13 +527,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Merge with remembered approvals so a resumed scan still reports the
     # full active set, then diff for what is genuinely new.
-    merged = dict(state["approvals"])
-    for key, a in latest_active(events).items():
-        merged[key] = a
-    # A revoke seen in this window must clear a remembered approval.
-    for a in events:
-        if not is_active(a):
-            merged.pop(approval_key(a), None)
+    merged = merge_events(state["approvals"], events)
+    # Permit2 allowances expire silently (no event): drop remembered
+    # entries that have since expired instead of listing them forever.
+    merged = {k: v for k, v in merged.items() if is_active(v)}
     current = {k: v for k, v in merged.items()
                if v["chain"] == args.chain and v["owner"] == owner}
     new = [assess(a, allowlist) for a in diff_new(state["approvals"], current)]
@@ -411,7 +539,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.state:
         state["approvals"] = merged
-        state["last_block"][cursor] = to_block
+        # Never move the cursor backwards (e.g. a --demo run or a manual
+        # --to-block against a live state file would rescan/skip ranges).
+        state["last_block"][cursor] = max(
+            state["last_block"].get(cursor, 0), to_block)
         save_state(args.state, state)
 
     if args.as_json:

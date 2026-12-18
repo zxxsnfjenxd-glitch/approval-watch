@@ -112,7 +112,7 @@ class ScanTests(unittest.TestCase):
         self.assertTrue(all(aw.is_unlimited(a) for a in found))
         log_call = [c for c in calls if c["method"] == "eth_getLogs"][0]
         topics = log_call["params"][0]["topics"]
-        self.assertEqual(topics[0], [aw.APPROVAL_TOPIC, aw.APPROVAL_FOR_ALL_TOPIC])
+        self.assertEqual(topics[0], aw.ALL_TOPICS)
         self.assertEqual(topics[1], aw.address_topic(OWNER))
 
     def test_rpc_error_raises(self):
@@ -131,7 +131,9 @@ class CliDemoTests(unittest.TestCase):
                           "--state", str(state), "--fail-on-high"])
             self.assertEqual(rc, 2)  # new high-risk approvals in the sample
             saved = json.loads(state.read_text())
-            self.assertEqual(len(saved["approvals"]), 2)  # revoked one excluded
+            # unlimited ERC-20 + ApprovalForAll + ERC-721 #7 + Permit2;
+            # the revoked finite ERC-20 is excluded
+            self.assertEqual(len(saved["approvals"]), 4)
             rc2 = aw.main(["--address", OWNER, "--demo", str(sample),
                            "--state", str(state), "--fail-on-high"])
             self.assertEqual(rc2, 0)  # nothing new on the second run
@@ -196,3 +198,181 @@ class IncompleteReadTests(unittest.TestCase):
             return {"result": hex(9)}
         client = aw.RpcClient("http://x.invalid", transport=transport)
         self.assertEqual(client.block_number(), 9)
+
+
+PERMIT2 = "0x000000000022d473030f116ddee9f6b43ac78ba3"
+FAR_FUTURE = 4_102_444_800  # 2100-01-01
+
+
+def make_erc721_log(spender=SPENDER, token_id=7, block=100):
+    return {"address": TOKEN,
+            "topics": [aw.APPROVAL_TOPIC, aw.address_topic(OWNER),
+                       aw.address_topic(spender),
+                       "0x" + format(token_id, "064x")],
+            "data": "0x", "blockNumber": hex(block), "logIndex": "0x0",
+            "transactionHash": "0x" + "ab" * 32}
+
+
+def make_permit2_log(topic=None, amount=500, expiration=FAR_FUTURE,
+                     block=100, spender=SPENDER):
+    data = "0x" + format(amount, "064x") + format(expiration, "064x")
+    if topic == aw.PERMIT2_PERMIT_TOPIC:
+        data += format(1, "064x")
+    return {"address": PERMIT2,
+            "topics": [topic or aw.PERMIT2_APPROVAL_TOPIC,
+                       aw.address_topic(OWNER), aw.address_topic(TOKEN),
+                       aw.address_topic(spender)],
+            "data": data, "blockNumber": hex(block), "logIndex": "0x0",
+            "transactionHash": "0x" + "ab" * 32}
+
+
+class Erc721Tests(unittest.TestCase):
+    def test_single_nft_approval_decoded_not_zero_erc20(self):
+        a = aw.decode_log(make_erc721_log(), "ethereum")
+        self.assertEqual((a["kind"], a["token_id"], a["value"]),
+                         ("erc721", 7, 1))
+        self.assertTrue(aw.is_active(a))
+        self.assertEqual(aw.assess(a)["risk"], "medium")
+
+    def test_erc721_does_not_revoke_remembered_erc20(self):
+        erc20 = aw.decode_log(make_log(aw.APPROVAL_TOPIC, hex(500)), "ethereum")
+        nft = aw.decode_log(make_erc721_log(block=101), "ethereum")
+        merged = aw.merge_events({aw.approval_key(erc20): erc20}, [nft])
+        self.assertEqual(len(merged), 2)
+
+    def test_reapprove_to_other_spender_replaces_and_diffs(self):
+        other = "0x3333333333333333333333333333333333333333"
+        first = aw.decode_log(make_erc721_log(), "ethereum")
+        second = aw.decode_log(make_erc721_log(spender=other, block=101),
+                               "ethereum")
+        cur = aw.latest_active([first, second])
+        self.assertEqual([a["spender"] for a in cur.values()], [other])
+        prev = aw.latest_active([first])
+        self.assertEqual(len(aw.diff_new(prev, cur)), 1)
+
+    def test_zero_address_approval_clears(self):
+        first = aw.decode_log(make_erc721_log(), "ethereum")
+        cleared = aw.decode_log(
+            make_erc721_log(spender=aw.ZERO_ADDRESS, block=101), "ethereum")
+        self.assertEqual(aw.merge_events(
+            {aw.approval_key(first): first}, [cleared]), {})
+
+
+class Permit2Tests(unittest.TestCase):
+    def test_approval_decoded_with_token_and_expiration(self):
+        a = aw.decode_log(make_permit2_log(), "base")
+        self.assertEqual((a["kind"], a["token"], a["spender"], a["value"],
+                          a["expiration"], a["contract"]),
+                         ("permit2", TOKEN, SPENDER, 500, FAR_FUTURE, PERMIT2))
+
+    def test_permit_event_and_unlimited_is_high(self):
+        a = aw.decode_log(make_permit2_log(
+            topic=aw.PERMIT2_PERMIT_TOPIC, amount=aw.PERMIT2_UNLIMITED), "base")
+        self.assertTrue(aw.is_unlimited(a))
+        self.assertEqual(a["nonce"], 1)
+        self.assertEqual(aw.assess(a, now=1_700_000_000)["risk"], "high")
+
+    def test_lockdown_clears_remembered(self):
+        a = aw.decode_log(make_permit2_log(), "base")
+        lock = aw.decode_log(make_permit2_log(
+            topic=aw.PERMIT2_LOCKDOWN_TOPIC, amount=0, expiration=0,
+            block=101), "base")
+        self.assertEqual(aw.merge_events({aw.approval_key(a): a}, [lock]), {})
+
+    def test_expired_is_inactive(self):
+        a = aw.decode_log(make_permit2_log(expiration=1_600_000_000), "base")
+        self.assertFalse(aw.is_active(a, now=1_700_000_000))
+        r = aw.assess(a, now=1_700_000_000)
+        self.assertEqual((r["risk"], r["reasons"]),
+                         ("none", ["Permit2 allowance expired"]))
+
+    def test_expiration_extension_diffs_as_new(self):
+        a = aw.decode_log(make_permit2_log(expiration=1_800_000_000), "base")
+        b = aw.decode_log(make_permit2_log(expiration=FAR_FUTURE, block=101),
+                          "base")
+        self.assertEqual(len(aw.diff_new({aw.approval_key(a): a},
+                                         {aw.approval_key(b): b})), 1)
+
+    def test_malformed_data_ignored(self):
+        log = make_permit2_log()
+        log["data"] = "0x1234"
+        self.assertIsNone(aw.decode_log(log, "base"))
+
+
+class StateRobustnessTests(unittest.TestCase):
+    def test_save_state_atomic_no_tmp_left(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "sub" / "state.json"
+            aw.save_state(path, {"version": 1, "approvals": {},
+                                 "last_block": {}})
+            self.assertTrue(path.exists())
+            self.assertFalse(path.with_suffix(".json.tmp").exists())
+
+    def test_cursor_never_moves_backwards(self):
+        sample = Path(__file__).resolve().parents[1] / "examples" / "sample-logs.json"
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state.json"
+            aw.main(["--address", OWNER, "--demo", str(sample),
+                     "--state", str(state)])
+            saved = json.loads(state.read_text())
+            cursor = f"ethereum|{OWNER}"
+            self.assertEqual(saved["last_block"][cursor], 105)
+            saved["last_block"][cursor] = 999_999
+            state.write_text(json.dumps(saved))
+            aw.main(["--address", OWNER, "--demo", str(sample),
+                     "--state", str(state)])
+            self.assertEqual(json.loads(state.read_text())
+                             ["last_block"][cursor], 999_999)
+
+    def test_bad_ranges_exit_2(self):
+        with self.assertRaises(SystemExit) as ctx:
+            aw.main(["--address", OWNER, "--from-block", "10",
+                     "--to-block", "5"])
+        self.assertEqual(ctx.exception.code, 2)
+        with self.assertRaises(SystemExit):
+            aw.main(["--address", OWNER, "--lookback", "0"])
+
+
+class MergeOrderTests(unittest.TestCase):
+    """Regression: revoke-then-reapprove in one window must stay active."""
+
+    def _ev(self, value, block, idx=0):
+        return aw.decode_log(
+            make_log(aw.APPROVAL_TOPIC, hex(value), block=block, idx=idx),
+            "ethereum")
+
+    def test_revoke_then_reapprove_stays_active_and_is_new(self):
+        remembered = aw.latest_active([self._ev(500, 100)])
+        events = [self._ev(0, 101), self._ev(2**256 - 1, 102)]
+        merged = aw.merge_events(remembered, events)
+        self.assertEqual(len(merged), 1)
+        self.assertTrue(aw.is_unlimited(next(iter(merged.values()))))
+        self.assertEqual(len(aw.diff_new(remembered, merged)), 1)
+
+    def test_approve_then_revoke_clears_remembered(self):
+        remembered = aw.latest_active([self._ev(500, 100)])
+        merged = aw.merge_events(remembered,
+                                 [self._ev(900, 101), self._ev(0, 102)])
+        self.assertEqual(merged, {})
+
+    def test_unordered_events_sorted_by_block_and_index(self):
+        events = [self._ev(700, 102), self._ev(0, 101), self._ev(500, 100)]
+        merged = aw.merge_events({}, events)
+        self.assertEqual(next(iter(merged.values()))["value"], 700)
+        same_block = [self._ev(0, 100, idx=1), self._ev(500, 100, idx=0)]
+        self.assertEqual(aw.merge_events({}, same_block), {})
+
+    def test_corrupt_state_is_clean_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            bad = Path(td) / "state.json"
+            bad.write_text("{not json")
+            with self.assertRaisesRegex(ValueError, "corrupt"):
+                aw.load_state(bad)
+            bad.write_text('{"unexpected": true}')
+            with self.assertRaisesRegex(ValueError, "unexpected shape"):
+                aw.load_state(bad)
+
+    def test_version_flag(self):
+        with self.assertRaises(SystemExit) as cm:
+            aw.main(["--version"])
+        self.assertEqual(cm.exception.code, 0)

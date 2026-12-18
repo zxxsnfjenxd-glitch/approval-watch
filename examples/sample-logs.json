@@ -46,5 +46,31 @@
     "blockNumber": "0x67",
     "logIndex": "0x0",
     "transactionHash": "0xabababababababababababababababababababababababababababababababab"
+  },
+  {
+    "address": "0xdddddddddddddddddddddddddddddddddddddddd",
+    "topics": [
+      "0x8c5be1e5ebec7d5bd14f71427d1e84f3dd0314c0f7b2291e5b200ac8c7c3b925",
+      "0x0000000000000000000000001111111111111111111111111111111111111111",
+      "0x0000000000000000000000005555555555555555555555555555555555555555",
+      "0x0000000000000000000000000000000000000000000000000000000000000007"
+    ],
+    "data": "0x",
+    "blockNumber": "0x68",
+    "logIndex": "0x0",
+    "transactionHash": "0xcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+  },
+  {
+    "address": "0x000000000022d473030f116ddee9f6b43ac78ba3",
+    "topics": [
+      "0xc6a377bfc4eb120024a8ac08eef205be16b817020812c73223e81d1bdb9708ec",
+      "0x0000000000000000000000001111111111111111111111111111111111111111",
+      "0x000000000000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "0x0000000000000000000000006666666666666666666666666666666666666666"
+    ],
+    "data": "0x000000000000000000000000ffffffffffffffffffffffffffffffffffffffff00000000000000000000000000000000000000000000000000000000f48657000000000000000000000000000000000000000000000000000000000000000001",
+    "blockNumber": "0x69",
+    "logIndex": "0x0",
+    "transactionHash": "0xefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef"
   }
 ]
